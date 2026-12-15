@@ -41,15 +41,20 @@ def collect_intraday_data():
             tickers.add(item['ticker3'])
     
     print(f"[{datetime.now().isoformat()}] Сбор данных для {len(tickers)} тикеров "
-          f"(MOEX ISS API)...")
-    
-    for ticker in tickers:
+          f"(MOEX ISS API, 8 потоков)...")
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _collect_ticker(ticker):
         for tf in TIMEFRAMES_TO_COLLECT:
             try:
                 df = get_intraday_history(ticker, timeframe=tf, days=DAYS_PER_TF.get(tf, 7))
-                print(f"  ✓ {ticker} ({tf}): {len(df)} свечей")
+                print(f"  ✓ {ticker} ({tf}): {len(df)} свечей", flush=True)
             except Exception as e:
-                print(f"  ✗ {ticker} ({tf}): {e}")
+                print(f"  ✗ {ticker} ({tf}): {e}", flush=True)
+
+    with ThreadPoolExecutor(max_workers=8) as _pool:
+        list(_pool.map(_collect_ticker, sorted(tickers)))
 
 def check_alerts():
     print(f"[{datetime.now().isoformat()}] Проверка алертов...")
