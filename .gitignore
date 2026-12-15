@@ -1,0 +1,6 @@
+.env
+venv/
+__pycache__/
+*.pyc
+.streamlit/secrets.toml
+spread_chart/frontend/plotly-local.js

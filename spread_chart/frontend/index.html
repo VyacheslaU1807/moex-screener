@@ -1,0 +1,232 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin:0; padding:0; background:transparent; }
+  #status { padding:3px 10px; font:11px monospace; color:#888; border-bottom:1px solid #2a2a2a; }
+  #status.err { color:#ff5252; }
+  #chart { width:100%; height:470px; }
+</style>
+<script>
+// plotly: локальная копия (из pip-пакета), CDN — фолбэк
+(function () {
+  var CDNS = [
+    "https://cdn.plot.ly/plotly-2.32.0.min.js",
+    "https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.32.0/plotly.min.js",
+    "https://unpkg.com/plotly.js-dist-min@2.32.0/plotly.min.js"
+  ];
+  var i = 0;
+  window.__plotlyFailed = false;
+  function tryCdn() {
+    if (typeof Plotly !== "undefined") { window.__plotlyOk = true; return; }
+    if (i >= CDNS.length) { window.__plotlyFailed = true; return; }
+    var s = document.createElement("script");
+    s.src = CDNS[i]; i++;
+    s.onload = function () { window.__plotlyOk = true; };
+    s.onerror = function () { tryCdn(); };
+    document.head.appendChild(s);
+  }
+  var local = document.createElement("script");
+  local.src = "plotly-local.js";
+  local.onload = function () { window.__plotlyOk = true; };
+  local.onerror = function () { tryCdn(); };
+  document.head.appendChild(local);
+})();
+</script>
+</head>
+<body>
+<div id="status">init</div>
+<div id="chart"></div>
+<script>
+// --- Минимальный бридж Streamlit Component SDK (postMessage-протокол) ---
+// Компонент без сборки: родитель шлёт isStreamlitMessage:type=streamlit:render,
+// мы отвечаем componentReady / setFrameHeight / setComponentValue.
+(function () {
+  function sendMsg(type, extra) {
+    var msg = { isStreamlitMessage: true, type: type };
+    if (extra) { for (var k in extra) { msg[k] = extra[k]; } }
+    try { window.parent.postMessage(msg, "*"); } catch (e) {}
+  }
+  window.Streamlit = {
+    setComponentReady: function () { sendMsg("streamlit:componentReady", { apiVersion: 1 }); },
+    setFrameHeight: function (h) { sendMsg("streamlit:setFrameHeight", { height: h }); },
+    setComponentValue: function (v) { sendMsg("streamlit:setComponentValue", { value: v, dataType: "json" }); }
+  };
+})();
+function _onParentMessage(ev) {
+  var d = ev.data;
+  if (d && d.isStreamlitMessage && d.type === "streamlit:render") {
+    window.dispatchEvent(new CustomEvent("streamlit:render", {
+      detail: { args: d.args || {}, disabled: d.disabled, theme: d.theme }
+    }));
+  }
+}
+window.addEventListener("message", _onParentMessage);
+</script>
+<script>
+var chartEl = document.getElementById("chart");
+var statusEl = document.getElementById("status");
+var suppressRelayout = false;
+var rendered = false;
+var pendingArgs = null;
+// _noArgsTimer
+var alertLevels = [];   // порядок = alert_ids
+var alertIds = [];
+var lastShapeTouched = -1;
+var lastShapeTouchTs = 0;
+
+function S(msg, isErr) {
+  statusEl.textContent = msg;
+  statusEl.className = isErr ? "err" : "";
+}
+function send(payload) {
+  try { if (window.parent.Streamlit) window.parent.Streamlit.setComponentValue(payload); } catch (e) {}
+}
+function fail(msg) { S("ERROR: " + msg, true); send({type: "error"}); }
+
+// зум колесом: X-зона (низ) / Y-зона (лево) / центр (обе оси)
+function zoomAxis(gd, axis, cursorFrac, factor) {
+  var range = gd._fullLayout[axis].range;
+  var a = range[0], b = range[1];
+  var c = a + (b - a) * cursorFrac;
+  var upd = {};
+  upd[axis + ".range"] = [c - (c - a) * factor, c + (b - c) * factor];
+  suppressRelayout = true;
+  Plotly.relayout(gd, upd).then(function () { suppressRelayout = false; });
+}
+function attachWheel(gd) {
+  gd.addEventListener("wheel", function (e) {
+    e.preventDefault();
+    var rect = gd.getBoundingClientRect();
+    var lx = e.clientX - rect.left, ly = e.clientY - rect.top;
+    var plots = gd._fullLayout._plots || [];
+    var bb = plots.length ? plots[0].boundingBox : null;
+    var factor = e.deltaY < 0 ? 0.82 : 1.22;
+    if (bb && ly > bb.y1 && lx >= bb.x0 && lx <= bb.x1) {
+      zoomAxis(gd, "xaxis", Math.min(1, Math.max(0, (lx - bb.x0) / (bb.x1 - bb.x0))), factor);
+    } else if (bb && lx < bb.x0 && ly >= bb.y0 && ly <= bb.y1) {
+      zoomAxis(gd, "yaxis", Math.min(1, Math.max(0, 1 - (ly - bb.y0) / (bb.y1 - bb.y0))), factor);
+    } else if (bb && lx >= bb.x0 && lx <= bb.x1 && ly >= bb.y0 && ly <= bb.y1) {
+      var cfx = (lx - bb.x0) / (bb.x1 - bb.x0);
+      var cfy = 1 - (ly - bb.y0) / (bb.y1 - bb.y0);
+      var rx = gd._fullLayout.xaxis.range, ry = gd._fullLayout.yaxis.range;
+      var cx = rx[0] + (rx[1] - rx[0]) * cfx, cy = ry[0] + (ry[1] - ry[0]) * cfy;
+      suppressRelayout = true;
+      Plotly.relayout(gd, {
+        "xaxis.range": [cx - (cx - rx[0]) * factor, cx + (rx[1] - cx) * factor],
+        "yaxis.range": [cy - (cy - ry[0]) * factor, cy + (ry[1] - cy) * factor]
+      }).then(function () { suppressRelayout = false; });
+    }
+  }, {passive: false});
+}
+
+// Y курсора в координатах данных (включая пустоту выше/ниже линии)
+function yFromEvent(gd, ev) {
+  if (ev.points && ev.points.length) {
+    var p = ev.points[0];
+    if (p.y !== undefined && p.y !== null) return p.y;
+  }
+  var e = ev.event;
+  if (!e) return null;
+  var plots = gd._fullLayout._plots || [];
+  if (!plots.length) return null;
+  var bb = plots[0].boundingBox;
+  var ypx = e.offsetY - bb.y0;
+  return gd._fullLayout.yaxis.p2c(ypx);
+}
+
+function buildShapes() {
+  var shapes = [];
+  for (var i = 0; i < alertLevels.length; i++) {
+    shapes.push({
+      type: "line", xref: "x", yref: "y",
+      x0: 0, x1: 1, xsizemode: "fraction", ysizemode: "scaled",
+      y0: alertLevels[i], y1: alertLevels[i],
+      editable: true,
+      line: { color: "#4caf50", width: 2 },
+      label: { text: String(alertLevels[i]), font: { color: "#4caf50" } }
+    });
+  }
+  return shapes;
+}
+
+function doRender() {
+  if (!pendingArgs) return;
+  if (typeof Plotly === "undefined") {
+    if (window.__plotlyFailed) { fail("plotly недоступен (нет plotly-local.js и CDN)"); return; }
+    S("загрузка plotly...");
+    setTimeout(doRender, 200);
+    return;
+  }
+  if (rendered) return;
+  var args = pendingArgs;
+  S("plotly ok | parsing fig");
+  var fig;
+  try { fig = JSON.parse(args.fig); }
+  catch (e) { fail("JSON: " + e.message); return; }
+  alertLevels = args.alert_levels || [];
+  alertIds = args.alert_ids || [];
+  fig.layout = fig.layout || {};
+  fig.layout.uirevision = fig.layout.uirevision || "keep-zoom";
+  fig.layout.dragmode = "pan";
+  fig.layout.shapes = buildShapes();
+  var cfg = { scrollZoom: false, displayModeBar: false, editable: true,
+              doubleClick: false, responsive: true };
+  S("newPlot, traces=" + (fig.data ? fig.data.length : 0) + ", alerts=" + alertLevels.length);
+  Plotly.newPlot(chartEl, fig.data, fig.layout, cfg).then(function (gd) {
+    rendered = true;
+    S("ok | алертов: " + alertLevels.length + " | drag линии, dblclick по линии — удалить, click — новый уровень");
+
+    gd.removeAllListeners("plotly_click");
+    gd.removeAllListeners("plotly_relayout");
+    gd.removeAllListeners("plotly_doubleclick");
+
+    gd.on("plotly_click", function (ev) {
+      var y = yFromEvent(gd, ev || {});
+      if (y !== null && y !== undefined && isFinite(y)) send({type: "click", y: y});
+    });
+
+    gd.on("plotly_relayout", function (ev) {
+      if (suppressRelayout || !ev) return;
+      var keys = Object.keys(ev);
+      for (var i = 0; i < keys.length; i++) {
+        var m = keys[i].match(/^shapes\[(\d+)\]\.y[01]$/);
+        if (m) {
+          var idx = parseInt(m[1], 10);
+          lastShapeTouched = idx;
+          lastShapeTouchTs = Date.now();
+          send({type: "drag", alert_index: idx, alert_id: alertIds[idx], y: ev[keys[i]]});
+          break;
+        }
+      }
+    });
+
+    gd.on("plotly_doubleclick", function () {
+      if (lastShapeTouched >= 0 && Date.now() - lastShapeTouchTs < 2500) {
+        send({type: "delete", alert_index: lastShapeTouched, alert_id: alertIds[lastShapeTouched]});
+        lastShapeTouched = -1;
+      }
+    });
+
+    attachWheel(gd);
+  }).catch(function (e) { fail("newPlot: " + (e && e.message)); });
+}
+
+function onRender(event) {
+  var detail = event.detail || {};
+  var args = detail.args || detail;
+  if (args && args.fig) { pendingArgs = args; doRender(); }
+}
+window.addEventListener("streamlit:render", onRender);
+if (window.Streamlit) {
+  window.Streamlit.setComponentReady();
+  window.Streamlit.setFrameHeight(500);
+  S("ready, waiting args");
+}
+setTimeout(function () {
+  if (!pendingArgs) { fail("нет ответа от Streamlit (args не пришли)"); }
+}, 6000);
+</script>
+</body>
+</html>

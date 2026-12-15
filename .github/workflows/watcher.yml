@@ -1,0 +1,41 @@
+name: moex-watcher
+
+on:
+  schedule:
+    # Пн-Пт 10:00-23:59 МСК (07:00-20:59 UTC). БЕЗЛИМИТ только для ПУБЛИЧНОГО репо.
+    - cron: '*/5 7-20 * * 1-5'
+    # Сб-Вс 10:00-18:59 МСК (выходные сессии)
+    - cron: '*/5 7-15 * * 6,0'
+    # ПРИВАТНЫЙ репо (лимит ~2000 мин/мес): закомментируй строки выше и раскомментируй эти:
+    # - cron: '*/20 7-20 * * 1-5'
+    # - cron: '*/20 7-15 * * 6,0'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Deps
+        run: pip install -r requirements.txt
+      - name: Secrets to .env
+        run: |
+          echo "TELEGRAM_BOT_TOKEN=${{ secrets.TELEGRAM_BOT_TOKEN }}" > .env
+          echo "TELEGRAM_CHAT_ID=${{ secrets.TELEGRAM_CHAT_ID }}" >> .env
+          echo "FINAM_SECRET=${{ secrets.FINAM_SECRET }}" >> .env
+      - name: Watch cycle
+        run: python watcher.py --once
+      - name: Save cache back to repo
+        run: |
+          git config user.name "watcher-bot"
+          git config user.email "watcher-bot@users.noreply.github.com"
+          git add moex_cache.db tickers_snapshot.json funding 2>/dev/null || git add moex_cache.db tickers_snapshot.json || true
+          git diff --cached --quiet || git commit -m "cache: $(date -u +%Y-%m-%d_%H-%M)"
+          git push
